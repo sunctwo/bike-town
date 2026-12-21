@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>小镇骑行 · Rust + Three.js</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #9fd0f5;
+    font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  canvas { display: block; }
+  #hud { position: fixed; inset: 0; pointer-events: none; color: #fff; }
+  .card {
+    background: rgba(20, 30, 45, 0.55); backdrop-filter: blur(6px);
+    border-radius: 14px; padding: 10px 16px; color: #fff;
+    box-shadow: 0 4px 18px rgba(0,0,0,.18);
+  }
+  #speedo { position: fixed; right: 16px; bottom: 16px; text-align: right; }
+  #speedo .num { font-size: 42px; font-weight: 800; line-height: 1; letter-spacing: -1px; }
+  #speedo .unit { font-size: 12px; opacity: .8; }
+  #speedo .odo { font-size: 12px; opacity: .85; margin-top: 4px; }
+  #status { position: fixed; left: 16px; bottom: 16px; font-size: 13px; line-height: 1.5; }
+  #title {
+    position: fixed; top: 16px; left: 16px;
+  }
+  #title h1 { font-size: 17px; font-weight: 700; }
+  #title p { font-size: 12px; opacity: .85; margin-top: 2px; }
+  #toast {
+    position: fixed; top: 18%; left: 50%; transform: translateX(-50%);
+    font-size: 16px; font-weight: 700; opacity: 0; transition: opacity .25s;
+    text-shadow: 0 2px 8px rgba(0,0,0,.5);
+  }
+  #help {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    text-align: center; font-size: 15px; line-height: 2; transition: opacity .6s;
+  }
+  #help b { color: #ffd76e; }
+  #loading {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: #9fd0f5; color: #2b4a63; font-size: 18px; font-weight: 700; z-index: 10;
+    transition: opacity .4s;
+  }
+  /* 触屏按钮 */
+  .touch-btn {
+    position: fixed; width: 64px; height: 64px; border-radius: 50%;
+    background: rgba(20,30,45,.45); border: 2px solid rgba(255,255,255,.5);
+    color: #fff; font-size: 26px; display: none; align-items: center; justify-content: center;
+    pointer-events: auto; user-select: none; -webkit-user-select: none; touch-action: none;
+  }
+  .touch-btn:active { background: rgba(255,215,110,.5); }
+  #btnL { left: 20px; bottom: 96px; }
+  #btnR { left: 100px; bottom: 96px; }
+  #btnGo { right: 20px; bottom: 110px; }
+  #btnBrake { right: 20px; bottom: 26px; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div id="title" class="card">
+    <h1>🚲 小镇骑行</h1>
+    <p>Rust(WASM) 物理 · Three.js 渲染</p>
+  </div>
+  <div id="speedo" class="card">
+    <div class="num" id="spd">0</div>
+    <div class="unit">km/h</div>
+    <div class="odo" id="odo">里程 0 m</div>
+  </div>
+  <div id="status" class="card">🛣️ 柏油路</div>
+  <div id="toast"></div>
+  <div id="help" class="card">
+    <b>W / ↑</b> 踩踏板加速 &nbsp;&nbsp; <b>S / ↓</b> 刹车 / 倒车<br>
+    <b>A · D / ← →</b> 转向 &nbsp;&nbsp; <b>R</b> 回到路口<br>
+    柏油路快，草地上又慢又颠——小心别撞树！
+  </div>
+</div>
+<div id="loading">🚲 正在组装小镇…</div>
+<div class="touch-btn" id="btnL">◀</div>
+<div class="touch-btn" id="btnR">▶</div>
+<div class="touch-btn" id="btnGo">▲</div>
+<div class="touch-btn" id="btnBrake">▼</div>
+
+<script type="module" src="game.js"></script>
+</body>
+</html>
