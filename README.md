@@ -10,7 +10,11 @@
 
 ## 运行
 
-需要通过 HTTP 访问（WASM 无法用 file:// 直接加载）：
+**方式一（推荐）：单文件版，双击即玩**
+
+`dist/bike-town.html`（≈900 KB）已内嵌 three.js / 游戏代码 / WASM，双击用浏览器打开即可，无需服务器。重新生成：`python3 scripts/build_single.py`
+
+**方式二：多文件版，走 HTTP**
 
 ```bash
 cd bike-town
