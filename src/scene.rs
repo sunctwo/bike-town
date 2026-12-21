@@ -1,7 +1,7 @@
 //! 场景几何构建：可破坏校园建筑、校园道具、坦克、炮弹/爆炸/碎片粒子、地面阴影贴图。
 
 use crate::math::{mix_color, scale_color, Mat4, Vec3};
-use crate::world::{Building, FxKind, PropKind, World};
+use crate::world::{Building, FxKind, PropKind, World, CAMPUS_HALF};
 use std::f32::consts::{FRAC_PI_2, PI};
 
 // ---------------- 常量与调色板 ----------------
@@ -296,10 +296,13 @@ pub fn build_building(b: &Building) -> Option<Chunk> {
     Chunk::from_tris(tris)
 }
 
-// ---------------- 校园道具（不可破坏装饰） ----------------
+// ---------------- 校园道具（可被撞倒/炸毁，永久消失） ----------------
 pub fn build_props(world: &World) -> Vec<Chunk> {
     let mut chunks = Vec::new();
     for (pi, p) in world.props.iter().enumerate() {
+        if !p.alive {
+            continue;
+        }
         let mut tris = Vec::new();
         let mut pen = Pen::new(&mut tris);
         match p.kind {
@@ -365,7 +368,7 @@ pub fn build_props(world: &World) -> Vec<Chunk> {
     {
         let mut tris = Vec::new();
         let mut pen = Pen::new(&mut tris);
-        let e = 51.5f32;
+        let e = CAMPUS_HALF + 1.5;
         let h = 1.4f32;
         let th = 0.3f32;
         // 北 / 西 / 东
@@ -383,6 +386,10 @@ pub fn build_props(world: &World) -> Vec<Chunk> {
         }
         pen.box_local(&Mat4::IDENTITY, Vec3::new(0.0, 4.35, e), 5.4, 0.34, 0.38, 0xb05a45);
         pen.box_local(&Mat4::IDENTITY, Vec3::new(0.0, 4.35, e - 0.34), 2.5, 0.55, 0.06, 0xf2ecd8);
+        // 北门 / 西门 / 东门小门柱
+        for (gx, gz) in [(0.0f32, -e), (-e, 0.0), (e, 0.0)] {
+            pen.box_local(&Mat4::IDENTITY, Vec3::new(gx, 2.0, gz), 0.55, 2.0, 0.55, 0xb05a45);
+        }
         if let Some(c) = Chunk::from_tris(tris) {
             chunks.push(c);
         }
@@ -413,6 +420,101 @@ pub fn build_props(world: &World) -> Vec<Chunk> {
         }
     }
     chunks
+}
+
+// ---------------- 车辆（校车 / 小汽车；摧毁后变焦黑残骸） ----------------
+pub fn build_vehicles(world: &World) -> Vec<Chunk> {
+    let mut chunks = Vec::new();
+    let car_colors = [0xd94b3d, 0x3d7fd9, 0xe8d8a0, 0x4aa86a, 0xd98a3d];
+    for (vi, v) in world.vehicles.iter().enumerate() {
+        let mut tris = Vec::new();
+        let mut pen = Pen::new(&mut tris);
+        let xf = Mat4::translate(v.x, 0.0, v.z) * Mat4::rot_y(-v.heading);
+        if v.alive {
+            if v.bus {
+                // 校车：黄色长车身 + 白顶 + 黑窗带 + 车轮
+                pen.box_local(&xf, Vec3::new(0.0, 1.55, 0.0), 1.25, 1.05, 3.7, 0xf2c12e);
+                pen.box_local(&xf, Vec3::new(0.0, 2.68, 0.0), 1.18, 0.12, 3.55, 0xf4efe0);
+                pen.box_local(&xf, Vec3::new(0.0, 0.72, 0.0), 1.28, 0.14, 3.75, 0x2e3238);
+                for side in [-1.0f32, 1.0] {
+                    pen.box_local(&xf, Vec3::new(side * 1.26, 1.85, 0.0), 0.03, 0.34, 3.25, 0x2f3b48);
+                    pen.box_local(&xf, Vec3::new(side * 1.27, 1.25, 0.0), 0.025, 0.12, 3.3, 0xb5911c);
+                }
+                for wz in [-2.45f32, 2.45] {
+                    for side in [-1.0f32, 1.0] {
+                        let w = xf * Mat4::translate(side * 1.18, 0.52, wz) * Mat4::rot_z(FRAC_PI_2);
+                        pen.cylinder(&w, 0.52, 0.34, 10, 0x1e2124);
+                    }
+                }
+                pen.box_local(&xf, Vec3::new(0.0, 1.5, -3.72), 1.1, 0.8, 0.05, 0x9adce8);
+                pen.emissive = true;
+                for side in [-0.85f32, 0.85] {
+                    pen.box_local(&xf, Vec3::new(side, 0.95, -3.76), 0.16, 0.12, 0.04, 0xfff2b0);
+                }
+                pen.emissive = false;
+                pen.box_local(&xf, Vec3::new(0.0, 3.05, 0.0), 1.0, 0.05, 0.8, 0xf4efe0);
+            } else {
+                let col = car_colors[vi % car_colors.len()];
+                pen.box_local(&xf, Vec3::new(0.0, 0.72, 0.0), 0.92, 0.42, 2.05, col);
+                pen.box_local(&xf, Vec3::new(0.0, 1.30, 0.15), 0.78, 0.34, 1.05, scale_color(col, 0.92));
+                pen.box_local(&xf, Vec3::new(0.0, 1.36, 0.15), 0.80, 0.22, 0.86, 0x27323d);
+                pen.box_local(&xf, Vec3::new(0.0, 0.35, 0.0), 0.96, 0.10, 2.1, 0x24282c);
+                for wz in [-1.3f32, 1.3] {
+                    for side in [-1.0f32, 1.0] {
+                        let w = xf * Mat4::translate(side * 0.88, 0.36, wz) * Mat4::rot_z(FRAC_PI_2);
+                        pen.cylinder(&w, 0.36, 0.26, 8, 0x1b1e21);
+                    }
+                }
+                pen.emissive = true;
+                for side in [-0.62f32, 0.62] {
+                    pen.box_local(&xf, Vec3::new(side, 0.78, -2.08), 0.16, 0.10, 0.04, 0xfff2b0);
+                }
+                pen.emissive = false;
+            }
+        } else {
+            // 焦黑残骸：压扁、歪斜的车体骨架
+            let tilt = Mat4::rot_z(0.09) * Mat4::rot_x(0.06);
+            let wxf = xf * tilt;
+            if v.bus {
+                pen.box_local(&wxf, Vec3::new(0.0, 0.85, 0.0), 1.22, 0.75, 3.6, 0x262524);
+                pen.box_local(&wxf, Vec3::new(0.0, 1.72, 0.2), 1.05, 0.22, 3.1, 0x2f2d2b);
+                pen.box_local(&wxf, Vec3::new(0.0, 0.55, -3.7), 1.0, 0.5, 0.06, 0x1b1a19);
+                for wz in [-2.4f32, 2.4] {
+                    for side in [-1.0f32, 1.0] {
+                        let w = wxf * Mat4::translate(side * 1.16, 0.42, wz) * Mat4::rot_z(FRAC_PI_2);
+                        pen.cylinder(&w, 0.46, 0.30, 8, 0x151515);
+                    }
+                }
+            } else {
+                pen.box_local(&wxf, Vec3::new(0.0, 0.62, 0.0), 0.9, 0.30, 2.0, 0x242322);
+                pen.box_local(&wxf, Vec3::new(0.0, 1.0, 0.15), 0.72, 0.20, 0.95, 0x2d2b29);
+                for wz in [-1.25f32, 1.25] {
+                    for side in [-1.0f32, 1.0] {
+                        let w = wxf * Mat4::translate(side * 0.86, 0.3, wz) * Mat4::rot_z(FRAC_PI_2);
+                        pen.cylinder(&w, 0.30, 0.24, 8, 0x141414);
+                    }
+                }
+            }
+        }
+        if let Some(c) = Chunk::from_tris(tris) {
+            chunks.push(c);
+        }
+    }
+    chunks
+}
+
+// ---------------- 永久瓦砾堆网格 ----------------
+pub fn build_rubble(world: &World) -> Option<Chunk> {
+    if world.rubble.is_empty() {
+        return None;
+    }
+    let mut tris = Vec::with_capacity(world.rubble.len() * 12);
+    let mut pen = Pen::new(&mut tris);
+    for r in &world.rubble {
+        let xf = Mat4::translate(r.pos.x, r.pos.y, r.pos.z) * Mat4::rot_y(r.yaw);
+        pen.box_local(&xf, Vec3::ZERO, r.half.x, r.half.y, r.half.z, r.color);
+    }
+    Chunk::from_tris(tris)
 }
 
 struct SimpleRng(u32);
@@ -508,7 +610,12 @@ pub fn build_fx(world: &World, out: &mut Vec<Tri>) {
     pen.emissive = true;
     for s in &world.shells {
         let xf = Mat4::translate(s.pos.x, s.pos.y, s.pos.z);
-        pen.sphere(&xf, 0.15, 0.15, 0.15, 3, 6, 0xffd27a);
+        let (r, col) = match s.kind {
+            crate::world::ShellKind::He => (0.16, 0xffd27a),
+            crate::world::ShellKind::Ap => (0.11, 0xdaf4ff),
+            crate::world::ShellKind::Mg => (0.07, 0xfff0b8),
+        };
+        pen.sphere(&xf, r, r, r, 3, 6, col);
     }
     for p in &world.fx {
         let t = (p.age / p.life).clamp(0.0, 1.0);
@@ -567,7 +674,7 @@ pub fn build_fx(world: &World, out: &mut Vec<Tri>) {
 
 // ---------------- 地面阴影贴图（随建筑破坏重建） ----------------
 pub const SHADOW_SIZE: usize = 1024;
-pub const SHADOW_HALF: f32 = 76.0;
+pub const SHADOW_HALF: f32 = 100.0;
 
 pub struct ShadowMap {
     pub size: usize,
@@ -600,20 +707,30 @@ impl ShadowMap {
                         };
                         let hx = hf.x + 0.06;
                         let hz = hf.z + 0.06;
-                        let pts = vec![
-                            to_px(c.x - hx + ox, c.z - hz + oz),
-                            to_px(c.x + hx + ox, c.z - hz + oz),
-                            to_px(c.x + hx + ox, c.z + hz + oz),
-                            to_px(c.x - hx + ox, c.z + hz + oz),
-                        ];
-                        fill_convex_rect(&mut data, n, &pts, val);
+                        // 轴对齐阴影矩形：直接算像素边界，零分配（不再每块构造 Vec）
+                        let x0 = (((c.x - hx + ox + half) * scale).floor() as i32).max(0);
+                        let x1 = (((c.x + hx + ox + half) * scale).ceil() as i32).min(n as i32 - 1);
+                        let y0 = (((c.z - hz + oz + half) * scale).floor() as i32).max(0);
+                        let y1 = (((c.z + hz + oz + half) * scale).ceil() as i32).min(n as i32 - 1);
+                        for py in y0..=y1 {
+                            let row = &mut data[py as usize * n..(py as usize + 1) * n];
+                            for px in x0..=x1 {
+                                let cell = &mut row[px as usize];
+                                if *cell < val {
+                                    *cell = val;
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // 道具影子
+        // 道具影子（只投影仍然存活的）
         for p in &world.props {
+            if !p.alive {
+                continue;
+            }
             match p.kind {
                 PropKind::Tree => {
                     let (ox, oz) = shadow_offset(p.h * 0.62);
@@ -647,9 +764,16 @@ impl ShadowMap {
                 }
             }
         }
+        // 车辆影子
+        for v in &world.vehicles {
+            let (ox, oz) = shadow_offset(1.6);
+            let (cx, cz) = to_px(v.x + ox, v.z + oz);
+            let r = if v.bus { 2.6 } else { 1.5 };
+            fill_circle(&mut data, n, cx, cz, r * scale, 215);
+        }
         // 围墙
         {
-            let e = 51.5f32;
+            let e = CAMPUS_HALF + 1.5;
             let hw = 0.45 * scale;
             for (x0, z0, x1, z1) in [
                 (-e, -e, e, -e),
@@ -689,26 +813,6 @@ impl ShadowMap {
             }
         }
         Self { size: n, half, data: tmp }
-    }
-}
-
-/// 轴对齐矩形阴影（4 个角点）
-fn fill_convex_rect(data: &mut [u8], n: usize, pts: &[(f32, f32)], val: u8) {
-    let min_x = pts.iter().map(|p| p.0).fold(f32::MAX, f32::min);
-    let max_x = pts.iter().map(|p| p.0).fold(f32::MIN, f32::max);
-    let min_y = pts.iter().map(|p| p.1).fold(f32::MAX, f32::min);
-    let max_y = pts.iter().map(|p| p.1).fold(f32::MIN, f32::max);
-    let x0 = (min_x.floor() as i32).max(0);
-    let x1 = (max_x.ceil() as i32).min(n as i32 - 1);
-    let y0 = (min_y.floor() as i32).max(0);
-    let y1 = (max_y.ceil() as i32).min(n as i32 - 1);
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let idx = y as usize * n + x as usize;
-            if data[idx] < val {
-                data[idx] = val;
-            }
-        }
     }
 }
 

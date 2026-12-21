@@ -5,6 +5,7 @@
 
 mod game;
 mod math;
+mod objectives;
 mod render;
 mod scene;
 mod world;
@@ -14,7 +15,7 @@ use render::{save_png, Renderer};
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use world::{Controls, DEFAULT_SEED};
+use world::{Controls, ShellKind, DEFAULT_SEED};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, WindowEvent};
@@ -54,7 +55,11 @@ impl Default for Options {
 
 fn usage() -> String {
     format!(
-        "坦克进学校 v{VERSION} —— 纯 Rust 原生 3D 反差游戏（软件渲染，无 Three.js）\n\
+        "坦克进学校 PRO v{VERSION} —— 纯 Rust 原生 3D 反差游戏（软件渲染，无 Three.js / 无 WebGL / 无 GPU）\n\
+\n\
+玩法:\n\
+  10 栋可破坏建筑、60+ 可撞毁道具、7 辆可炸毁车辆；墙体/道具/车辆/焦痕/瓦砾全部永久保留。\n\
+  6 个阶段目标 + 得分 + 小地图 + 3 种机位 + HE / AP 穿甲弹 / 车载机枪。\n\
 \n\
 用法:\n\
   tank-school                            打开窗口游玩\n\
@@ -64,15 +69,19 @@ fn usage() -> String {
   W / S 或 ↑ / ↓    前进 / 后退\n\
   A / D 或 ← / →    车体转向\n\
   Q / E             旋转炮塔\n\
-  Space / J / Enter 开炮\n\
-  R                 重置坦克位置（被炸碎的墙不会恢复）\n\
-  Esc               退出\n\
+  Space / J / Enter 主炮开火（HE 高爆 / AP 穿甲）\n\
+  F                 车载机枪连射\n\
+  1 / 2 / Tab       切换弹种：1=HE，2=AP，Tab 循环\n\
+  C                 切换机位：追尾 / 炮瞄瞄准镜 / 环绕\n\
+  M                 小地图开关\n\
+  R                 重置坦克位置（墙、树、车、焦痕全部保留）\n\
+  Esc               暂停 / 继续（暂停时按 Q 退出）\n\
 \n\
 抗锯齿:\n\
-  默认 2×2 超采样（SSAA，每像素 4 个采样点）；--ssaa 1 关闭（更快，锯齿明显）\n\
+  默认 2×2 超采样（SSAA，每像素 4 个采样点）+ 地面解析覆盖率 AA；--ssaa 1 关闭（更快）\n\
 \n\
 无窗口模式:\n\
-  tank-school --screenshot <out.png> [--script <spawn|drive|fire|breach>] [--width W --height H] [--ssaa 1|2]\n\
+  tank-school --screenshot <out.png> [--script <spawn|drive|fire|breach|ap|smash|tour>] [--width W --height H] [--ssaa 1|2]\n\
   tank-school --bench [--frames N] [--ssaa 1|2]\n"
     )
 }
@@ -102,7 +111,7 @@ fn parse_args() -> Result<Options, String> {
             "--script" => {
                 let v = next("--script")?;
                 o.script = Script::from_name(&v).ok_or_else(|| {
-                    format!("未知脚本: {v}（可选 spawn / drive / fire / breach）")
+                    format!("未知脚本: {v}（可选 spawn / drive / fire / breach / ap / smash / tour）")
                 })?;
             }
             "--screenshot" => o.screenshot = Some(next("--screenshot")?),
@@ -175,7 +184,7 @@ fn run_screenshot(opts: &Options) -> Result<(), String> {
     save_png(path, width, height, &renderer.fb)?;
     let tank = &game.world.tank;
     eprintln!(
-        "[screenshot] {}x{} seed={} ssaa={} script={} t={:.2}s tank=({:.1},{:.1}) speed={:.1}km/h fired={} explosions={} walls_broken={}/{} fx={} -> {}",
+        "[screenshot] {}x{} seed={} ssaa={} script={} t={:.2}s tank=({:.1},{:.1}) speed={:.1}km/h fired={} explosions={} walls_broken={}/{} props={} vehicles={} ap={} rubble={} fx={} cam={} -> {}",
         width,
         height,
         opts.seed,
@@ -189,7 +198,12 @@ fn run_screenshot(opts: &Options) -> Result<(), String> {
         game.world.explosions,
         game.world.walls_broken,
         game.world.total_blocks,
+        game.world.props_destroyed,
+        game.world.vehicles_destroyed,
+        game.world.ap_pierces,
+        game.world.rubble.len(),
         game.world.fx.len(),
+        game.cam_mode.label(),
         path
     );
     Ok(())
@@ -252,6 +266,7 @@ struct Keys {
     q: bool,
     e: bool,
     fire: bool,
+    mg: bool,
 }
 
 impl Keys {
@@ -261,6 +276,7 @@ impl Keys {
             steer: (if self.right { 1.0 } else { 0.0 }) - (if self.left { 1.0 } else { 0.0 }),
             turret: (if self.e { 1.0 } else { 0.0 }) - (if self.q { 1.0 } else { 0.0 }),
             fire: self.fire,
+            mg: self.mg,
         }
     }
     fn clear(&mut self) {
@@ -299,7 +315,7 @@ impl ApplicationHandler for App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("坦克进学校 — Pure Rust（软件渲染）")
+            .with_title("坦克进学校 PRO — Pure Rust（软件渲染）")
             .with_inner_size(LogicalSize::new(1024.0, 640.0))
             .with_min_inner_size(LogicalSize::new(640.0, 400.0));
         let window = match event_loop.create_window(attrs) {
@@ -355,10 +371,25 @@ impl ApplicationHandler for App {
                 let Some(st) = &mut self.state else { return };
                 if let PhysicalKey::Code(code) = event.physical_key {
                     let pressed = event.state == ElementState::Pressed;
+                    // 暂停时只响应 Esc 恢复 / Q 退出
+                    if st.game.paused {
+                        if pressed {
+                            match code {
+                                KeyCode::Escape | KeyCode::KeyP => {
+                                    st.game.toggle_pause();
+                                    st.keys.clear();
+                                }
+                                KeyCode::KeyQ => event_loop.exit(),
+                                _ => {}
+                            }
+                        }
+                        return;
+                    }
                     match code {
-                        KeyCode::Escape => {
+                        KeyCode::Escape | KeyCode::KeyP => {
                             if pressed {
-                                event_loop.exit();
+                                st.game.toggle_pause();
+                                st.keys.clear();
                             }
                         }
                         KeyCode::KeyW | KeyCode::ArrowUp => st.keys.up = pressed,
@@ -368,6 +399,32 @@ impl ApplicationHandler for App {
                         KeyCode::KeyQ => st.keys.q = pressed,
                         KeyCode::KeyE => st.keys.e = pressed,
                         KeyCode::Space | KeyCode::KeyJ | KeyCode::Enter => st.keys.fire = pressed,
+                        KeyCode::KeyF => st.keys.mg = pressed,
+                        KeyCode::Digit1 => {
+                            if pressed {
+                                st.game.set_shell(ShellKind::He);
+                            }
+                        }
+                        KeyCode::Digit2 => {
+                            if pressed {
+                                st.game.set_shell(ShellKind::Ap);
+                            }
+                        }
+                        KeyCode::Tab => {
+                            if pressed {
+                                st.game.cycle_shell();
+                            }
+                        }
+                        KeyCode::KeyC => {
+                            if pressed {
+                                st.game.cycle_camera();
+                            }
+                        }
+                        KeyCode::KeyM => {
+                            if pressed {
+                                st.game.toggle_minimap();
+                            }
+                        }
                         KeyCode::KeyR => {
                             if pressed {
                                 st.game.reset();
@@ -419,7 +476,8 @@ fn render_window_frame(st: &mut WindowState) {
     let now_i = Instant::now();
     let dt = (now_i - st.last).as_secs_f32().clamp(0.0, 0.05);
     st.last = now_i;
-    st.game.step(dt, st.keys.controls());
+    let controls = if st.game.paused { Controls::default() } else { st.keys.controls() };
+    st.game.step(dt, controls);
 
     let size = st.window.inner_size();
     if size.width == 0 || size.height == 0 {

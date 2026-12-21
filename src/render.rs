@@ -3,12 +3,12 @@
 
 use crate::math::{mix_color, smoothstep, Vec3};
 use crate::scene::{
-    build_building, build_fx, build_props, build_tank, Chunk, ShadowMap, Tri,
-    FOG_COLOR, FOG_END, FOG_START, GRASS_COLOR, GRASS_FIELD, LINE_COLOR, PATH_COLOR, PATH_LINE,
-    SKY_HORIZON, SKY_TOP, SUN_OX, SUN_OZ, TRACK_COLOR, TRACK_CX, TRACK_CZ, TRACK_HALF_LEN,
-    TRACK_INNER, TRACK_OUTER,
+    build_building, build_fx, build_props, build_rubble, build_tank, build_vehicles, Chunk,
+    ShadowMap, Tri, FOG_COLOR, FOG_END, FOG_START, GRASS_COLOR, GRASS_FIELD, LINE_COLOR,
+    PATH_COLOR, PATH_LINE, SKY_HORIZON, SKY_TOP, SUN_OX, SUN_OZ, TRACK_COLOR, TRACK_CX, TRACK_CZ,
+    TRACK_HALF_LEN, TRACK_INNER, TRACK_OUTER,
 };
-use crate::world::World;
+use crate::world::{World, CAMPUS_HALF, DECAL_HALF, DECAL_N};
 
 const NEAR: f32 = 0.18;
 
@@ -36,6 +36,25 @@ impl Camera {
     }
 }
 
+pub struct MinimapRect {
+    pub x0: f32,
+    pub z0: f32,
+    pub x1: f32,
+    pub z1: f32,
+    /// 完好度 0..1（1 为完好建筑，0 为彻底摧毁）
+    pub intact: f32,
+}
+
+pub struct MinimapData {
+    pub rects: Vec<MinimapRect>,
+    pub props: Vec<(f32, f32)>,
+    pub vehicles: Vec<(f32, f32, bool)>,
+    pub tank_x: f32,
+    pub tank_z: f32,
+    pub heading: f32,
+    pub turret: f32,
+}
+
 pub struct HudState {
     pub speed_kmh: u32,
     pub shells: u32,
@@ -44,6 +63,64 @@ pub struct HudState {
     pub help_alpha: f32,
     pub hit_blocks: u32,
     pub hit_alpha: f32,
+    pub camera_label: &'static str,
+    pub gunner: bool,
+    pub shell_label: &'static str,
+    pub shell_ap: bool,
+    pub mg_cd: f32,
+    pub minimap_on: bool,
+    pub paused: bool,
+    pub objective_title: String,
+    pub objective_hint: String,
+    pub objective_progress: u32,
+    pub objective_target: u32,
+    pub objective_index: usize,
+    pub objective_count: usize,
+    pub score: u32,
+    pub done_count: usize,
+    pub toast: String,
+    pub toast_alpha: f32,
+    pub all_done: bool,
+    pub props_destroyed: u32,
+    pub vehicles_destroyed: u32,
+    pub ap_pierces: u32,
+    pub minimap: Option<MinimapData>,
+}
+
+impl Default for HudState {
+    fn default() -> Self {
+        Self {
+            speed_kmh: 0,
+            shells: 0,
+            walls_broken: 0,
+            cooldown: 0.0,
+            help_alpha: 0.0,
+            hit_blocks: 0,
+            hit_alpha: 0.0,
+            camera_label: "CHASE",
+            gunner: false,
+            shell_label: "HE",
+            shell_ap: false,
+            mg_cd: 0.0,
+            minimap_on: false,
+            paused: false,
+            objective_title: String::new(),
+            objective_hint: String::new(),
+            objective_progress: 0,
+            objective_target: 1,
+            objective_index: 0,
+            objective_count: 6,
+            score: 0,
+            done_count: 0,
+            toast: String::new(),
+            toast_alpha: 0.0,
+            all_done: false,
+            props_destroyed: 0,
+            vehicles_destroyed: 0,
+            ap_pierces: 0,
+            minimap: None,
+        }
+    }
 }
 
 /// 4 个 sRGB 像素的整数平均（各通道先右移 2 位避免跨通道进位）。
@@ -72,6 +149,8 @@ pub struct Renderer {
     depth: Vec<f32>,
     shadow: ShadowMap,
     prop_chunks: Vec<Chunk>,
+    vehicle_chunks: Vec<Chunk>,
+    rubble_chunk: Option<Chunk>,
     building_chunks: Vec<Option<Chunk>>,
     tank_tris: Vec<Tri>,
     fx_tris: Vec<Tri>,
@@ -85,6 +164,8 @@ impl Renderer {
         let ss = ss.clamp(1, 4);
         let (iw, ih) = (width * ss, height * ss);
         let prop_chunks = build_props(world);
+        let vehicle_chunks = build_vehicles(world);
+        let rubble_chunk = build_rubble(world);
         let mut building_chunks = Vec::with_capacity(world.buildings.len());
         for b in world.buildings.iter_mut() {
             building_chunks.push(build_building(b));
@@ -109,6 +190,8 @@ impl Renderer {
             depth: vec![0.0; iw * ih],
             shadow,
             prop_chunks,
+            vehicle_chunks,
+            rubble_chunk,
             building_chunks,
             tank_tris: Vec::with_capacity(4096),
             fx_tris: Vec::with_capacity(16384),
@@ -147,6 +230,18 @@ impl Renderer {
                 b.dirty = false;
             }
         }
+        if world.props_dirty {
+            self.prop_chunks = build_props(world);
+            world.props_dirty = false;
+        }
+        if world.vehicles_dirty {
+            self.vehicle_chunks = build_vehicles(world);
+            world.vehicles_dirty = false;
+        }
+        if world.rubble_dirty {
+            self.rubble_chunk = build_rubble(world);
+            world.rubble_dirty = false;
+        }
 
         self.draw_sky_ground(world, cam);
 
@@ -158,10 +253,24 @@ impl Renderer {
         let tan_x = cam.tan_half * cam.aspect;
         let tan_y = cam.tan_half;
 
-        // 静态场景（道具 + 建筑）
+        // 静态场景（道具 + 车辆 + 瓦砾 + 建筑）
         {
-            let Renderer { geo_fb: fb, depth, prop_chunks, building_chunks, .. } = self;
-            for chunk in prop_chunks.iter().chain(building_chunks.iter().filter_map(|c| c.as_ref())) {
+            let Renderer {
+                geo_fb: fb,
+                depth,
+                prop_chunks,
+                vehicle_chunks,
+                rubble_chunk,
+                building_chunks,
+                ..
+            } = self;
+            let dynamic_chunks = [rubble_chunk.as_ref()].into_iter().flatten();
+            for chunk in prop_chunks
+                .iter()
+                .chain(vehicle_chunks.iter())
+                .chain(dynamic_chunks)
+                .chain(building_chunks.iter().filter_map(|c| c.as_ref()))
+            {
                 let c = cam.to_view(chunk.center);
                 let r = chunk.radius;
                 if c.z + r < NEAR || c.z - r > FOG_END {
@@ -261,6 +370,7 @@ impl Renderer {
         let eye = cam.eye;
         let shadow = &self.shadow;
         let lut = &self.sky_lut;
+        let decals = &world.decals;
         let tank = &world.tank;
         let (sox, soz) = (-SUN_OX * 0.9, -SUN_OZ * 0.9);
         let (bsx, bsz) = (tank.x + sox, tank.z + soz);
@@ -318,7 +428,7 @@ impl Renderer {
             let fb_row = &mut self.bg_fb[row..row + w];
 
             for x in 0..w {
-                let mut col = ground_albedo_aa(wx, wz, fp, inv_fp);
+                let mut col = ground_albedo_aa(wx, wz, fp, inv_fp, decals);
 
                 // 静态阴影贴图采样（未受阴影时跳过浮点换算）
                 let six = ((wx + sh_half) * sh_scale) as i32;
@@ -382,67 +492,159 @@ impl Renderer {
         let fb = &mut self.fb;
 
         // 标题
-        fill_round_rect(fb, w, h, 16, 16, 294, 84, 14, 0x141e2d, 0.55);
-        draw_text(fb, w, h, 31, 26, "TANK SCHOOL", 4, 0xffffff, 1.0, true);
-        draw_text(fb, w, h, 33, 66, "RUST - SOFTWARE 3D", 2, 0xffffff, 0.82, false);
+        fill_round_rect(fb, w, h, 16, 16, 306, 72, 14, 0x141e2d, 0.58);
+        draw_text(fb, w, h, 30, 24, "TANK SCHOOL", 4, 0xffffff, 1.0, true);
+        draw_text(fb, w, h, 32, 62, "PRO - CAMPUS DEMOLITION", 2, 0xffd27a, 0.92, false);
 
-        // 速度 / 炮弹 / 装填
-        let sw = 140;
-        let sh_ = 108;
+        // 目标面板（左上，标题下方）
+        let ox = 16;
+        let oy = 96;
+        let ow = 306;
+        let oh = 116;
+        fill_round_rect(fb, w, h, ox, oy, ow, oh, 14, 0x141e2d, 0.58);
+        if hud.all_done {
+            draw_text(fb, w, h, ox + 14, oy + 10, "MISSION COMPLETE", 2, 0x9adf7a, 1.0, false);
+            draw_text(fb, w, h, ox + 14, oy + 40, "CAMPUS DEMOLISHED", 2, 0xffffff, 0.95, false);
+            draw_text(fb, w, h, ox + 14, oy + 70, &format!("SCORE {}", hud.score), 2, 0xffd27a, 0.95, false);
+            draw_text(fb, w, h, ox + 14, oy + 94, "ALL 6 OBJECTIVES CLEAR", 1, 0xffffff, 0.82, false);
+        } else {
+            let idx = (hud.objective_index + 1).min(hud.objective_count);
+            draw_text(
+                fb, w, h, ox + 14, oy + 9,
+                &format!("OBJECTIVE {}/{}", idx, hud.objective_count),
+                1, 0xffd27a, 0.95, false,
+            );
+            let score_s = format!("SCORE {}", hud.score);
+            let sw = text_width(&score_s, 1);
+            draw_text(fb, w, h, ox + ow - 14 - sw, oy + 9, &score_s, 1, 0xffffff, 0.85, false);
+            draw_text(fb, w, h, ox + 14, oy + 26, &hud.objective_title, 2, 0xffffff, 0.98, false);
+            draw_text(fb, w, h, ox + 14, oy + 50, &hud.objective_hint, 1, 0xc8d2dc, 0.95, false);
+            let target = hud.objective_target.max(1);
+            let frac = (hud.objective_progress as f32 / target as f32).clamp(0.0, 1.0);
+            draw_progress_bar(fb, w, h, ox + 14, oy + 70, ow - 28, 12, frac, 0xffb45e, 0x2a3646, 0.95);
+            let prog_s = format!("{} / {}", hud.objective_progress, target);
+            draw_text(fb, w, h, ox + 14, oy + 90, &prog_s, 1, 0xffffff, 0.9, false);
+            let done_s = format!("DONE {}/{}", hud.done_count, hud.objective_count);
+            let dw = text_width(&done_s, 1);
+            draw_text(fb, w, h, ox + ow - 14 - dw, oy + 90, &done_s, 1, 0x9adf7a, 0.9, false);
+        }
+
+        // 小地图（右上角，M 开关）
+        if hud.minimap_on {
+            if let Some(mm) = &hud.minimap {
+                draw_minimap(fb, w, h, mm, w - 16 - 168, 16, 168);
+            }
+        }
+
+        // 准星（炮瞄模式）
+        if hud.gunner {
+            let cx = w / 2;
+            let cy = h / 2;
+            let col = 0xeaf6ff;
+            let a = 0.9;
+            for d in -26i32..=26 {
+                if d.abs() > 6 {
+                    blend_px(fb, w, h, cx + d, cy, col, a);
+                    blend_px(fb, w, h, cx, cy + d, col, a);
+                }
+            }
+            for d in 10i32..=16 {
+                blend_px(fb, w, h, cx + d, cy + d, col, 0.5);
+                blend_px(fb, w, h, cx + d, cy - d, col, 0.5);
+                blend_px(fb, w, h, cx - d, cy + d, col, 0.5);
+                blend_px(fb, w, h, cx - d, cy - d, col, 0.5);
+            }
+            blend_px(fb, w, h, cx, cy, 0xff5a3c, 1.0);
+            let label_s = "GUNNER SIGHT 1.0X";
+            let lw = text_width(label_s, 1);
+            draw_text(fb, w, h, cx - lw / 2, cy + 42, label_s, 1, col, 0.75, false);
+        }
+
+        // 速度 / 武器 / 相机（右下角）
+        let sw = 172;
+        let sh_ = 132;
         let sx = w - 16 - sw;
         let sy = h - 16 - sh_;
-        fill_round_rect(fb, w, h, sx, sy, sw, sh_, 14, 0x141e2d, 0.55);
+        fill_round_rect(fb, w, h, sx, sy, sw, sh_, 14, 0x141e2d, 0.6);
         let spd_s = hud.speed_kmh.to_string();
         let spd_scale = if spd_s.len() >= 3 { 4 } else { 5 };
         let spd_w = text_width(&spd_s, spd_scale);
-        draw_text(fb, w, h, sx + sw - 16 - spd_w, sy + 8, &spd_s, spd_scale, 0xffffff, 1.0, true);
+        draw_text(fb, w, h, sx + sw - 14 - spd_w, sy + 6, &spd_s, spd_scale, 0xffffff, 1.0, true);
         let unit = "KM/H";
         let unit_w = text_width(unit, 2);
-        draw_text(fb, w, h, sx + sw - 16 - unit_w, sy + 48, unit, 2, 0xffffff, 0.82, false);
-        let shells_s = format!("SHELLS {}", hud.shells);
-        let shell_w = text_width(&shells_s, 1);
-        draw_text(fb, w, h, sx + sw - 16 - shell_w, sy + 72, &shells_s, 1, 0xffffff, 0.82, false);
+        draw_text(fb, w, h, sx + sw - 14 - unit_w, sy + 44, unit, 2, 0xffffff, 0.82, false);
+        let shell_col = if hud.shell_ap { 0xffb45e } else { 0x9adf7a };
+        let shell_s = format!("SHELL {}", hud.shell_label);
+        draw_text(fb, w, h, sx + 14, sy + 68, &shell_s, 1, shell_col, 0.98, false);
+        let shells_s = format!("FIRED {}", hud.shells);
+        let shw = text_width(&shells_s, 1);
+        draw_text(fb, w, h, sx + sw - 14 - shw, sy + 68, &shells_s, 1, 0xffffff, 0.75, false);
         let ready = if hud.cooldown <= 0.001 {
             ("CANNON READY", 0x9adf7a)
         } else {
             ("RELOADING", 0xd0d0d0)
         };
-        let rw = text_width(ready.0, 1);
-        draw_text(fb, w, h, sx + sw - 16 - rw, sy + 86, ready.0, 1, ready.1, 0.95, false);
+        draw_text(fb, w, h, sx + 14, sy + 84, ready.0, 1, ready.1, 0.95, false);
+        let mg = if hud.mg_cd <= 0.001 { ("MG READY", 0x9adf7a) } else { ("MG FIRING", 0xffb45e) };
+        let mgw = text_width(mg.0, 1);
+        draw_text(fb, w, h, sx + sw - 14 - mgw, sy + 84, mg.0, 1, mg.1, 0.9, false);
+        let cam_s = format!("CAM {}", hud.camera_label);
+        draw_text(fb, w, h, sx + 14, sy + 102, &cam_s, 1, 0x9fc6e8, 0.9, false);
+        let map_s = if hud.minimap_on { "MAP ON" } else { "MAP OFF" };
+        let mw = text_width(map_s, 1);
+        draw_text(fb, w, h, sx + sw - 14 - mw, sy + 102, map_s, 1, 0x9fc6e8, 0.8, false);
+        draw_text(fb, w, h, sx + 14, sy + 117, "C CAM  M MAP  ESC PAUSE", 1, 0xffffff, 0.55, false);
 
-        // 破坏计数（强调永久）
+        // 破坏计数（强调永久，左下角）
         let line1 = format!("WALLS BROKEN {}", hud.walls_broken);
         let line2 = "PERMANENT - NO REPAIR";
-        let tw = text_width(&line1, 2).max(text_width(line2, 1));
+        let line3 = format!(
+            "PROPS {}  VEHICLES {}  AP {}",
+            hud.props_destroyed, hud.vehicles_destroyed, hud.ap_pierces
+        );
+        let tw = text_width(&line1, 2).max(text_width(line2, 1)).max(text_width(&line3, 1));
         let dw = tw + 58;
-        let dh = 66;
+        let dh = 86;
         let dx = 16;
         let dy = h - 16 - dh;
-        fill_round_rect(fb, w, h, dx, dy, dw, dh, 14, 0x141e2d, 0.55);
+        fill_round_rect(fb, w, h, dx, dy, dw, dh, 14, 0x141e2d, 0.6);
         fill_round_rect(fb, w, h, dx + 12, dy + 13, 10, 16, 4, 0xffb45e, 0.95);
-        draw_text(fb, w, h, dx + 30, dy + 12, &line1, 2, 0xffffff, 0.95, false);
-        draw_text(fb, w, h, dx + 30, dy + 40, line2, 1, 0xffb45e, 0.9, false);
+        draw_text(fb, w, h, dx + 30, dy + 10, &line1, 2, 0xffffff, 0.95, false);
+        draw_text(fb, w, h, dx + 30, dy + 38, line2, 1, 0xffb45e, 0.9, false);
+        draw_text(fb, w, h, dx + 30, dy + 58, &line3, 1, 0xc8d2dc, 0.9, false);
 
-        // 操作帮助
+        // 操作帮助（居中，带淡出）
         if hud.help_alpha > 0.01 {
             let a = hud.help_alpha.clamp(0.0, 1.0);
             let lines = [
-                "W / S: DRIVE     A / D: TURN",
-                "Q / E: TURRET    SPACE: FIRE",
-                "R: RESET TANK - WALLS STAY BROKEN",
+                "W/S DRIVE  A/D TURN  Q/E TURRET",
+                "SPACE FIRE  1/2/TAB SHELL  F MG",
+                "C CAMERA  M MAP  R TANK  ESC PAUSE",
             ];
             let lw = text_width(lines[0], 2).max(text_width(lines[1], 2)).max(text_width(lines[2], 2));
-            let pw = (lw + 48) as i32;
-            let ph = 96;
+            let pw = (lw + 44) as i32;
+            let ph = 92;
             let px = (w - pw) / 2;
-            let py = 112.min((h - ph - 12).max(12));
-            fill_round_rect(fb, w, h, px, py, pw, ph, 16, 0x141e2d, 0.55 * a);
+            let py = 222.min((h - ph - 110).max(110));
+            fill_round_rect(fb, w, h, px, py, pw, ph, 16, 0x141e2d, 0.6 * a);
             for (i, line) in lines.iter().enumerate() {
                 let ltw = text_width(line, 2) as i32;
                 let lx = (w - ltw) / 2;
-                let ly = py + 16 + i as i32 * 24;
+                let ly = py + 15 + i as i32 * 23;
                 draw_text(fb, w, h, lx, ly, line, 2, 0xffffff, a, false);
             }
+        }
+
+        // 目标完成提示 / 结算横幅
+        if hud.toast_alpha > 0.01 && !hud.toast.is_empty() {
+            let a = hud.toast_alpha.clamp(0.0, 1.0);
+            let scale = if hud.all_done { 3 } else { 2 };
+            let tw = text_width(&hud.toast, scale) as i32;
+            let tx = (w - tw) / 2;
+            let ty = if hud.all_done { (h as f32 * 0.36) as i32 } else { 136 };
+            let pw = (tw + 44).max(240);
+            fill_round_rect(fb, w, h, (w - pw) / 2, ty - 10, pw, 26 + 7 * scale as i32, 14, 0x101a26, 0.72 * a);
+            draw_text(fb, w, h, tx, ty, &hud.toast, scale, 0xffd27a, a, true);
         }
 
         // 命中提示
@@ -454,7 +656,114 @@ impl Renderer {
             let ty = (h as f32 * 0.16) as i32;
             draw_text(fb, w, h, tx, ty, &msg, 3, 0xffffff, a, true);
         }
+
+        // 暂停遮罩
+        if hud.paused {
+            fill_rect(fb, w, h, 0, 0, w, h, 0x0a1018, 0.62);
+            let title = "PAUSED";
+            let tw = text_width(title, 5) as i32;
+            draw_text(fb, w, h, (w - tw) / 2, h / 2 - 64, title, 5, 0xffffff, 1.0, true);
+            let l1 = "ESC RESUME     Q QUIT";
+            let l1w = text_width(l1, 2) as i32;
+            draw_text(fb, w, h, (w - l1w) / 2, h / 2 + 6, l1, 2, 0xffd27a, 0.98, false);
+            let l2 = "W/S DRIVE  A/D TURN  Q/E TURRET  SPACE FIRE";
+            let l2w = text_width(l2, 1) as i32;
+            draw_text(fb, w, h, (w - l2w) / 2, h / 2 + 42, l2, 1, 0xffffff, 0.82, false);
+            let l3 = "1 HE  2 AP  F MACHINE GUN  C CAMERA  M MAP  R TANK";
+            let l3w = text_width(l3, 1) as i32;
+            draw_text(fb, w, h, (w - l3w) / 2, h / 2 + 62, l3, 1, 0xffffff, 0.82, false);
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rect(fb: &mut [u32], w: i32, h: i32, x: i32, y: i32, rw: i32, rh: i32, color: u32, alpha: f32) {
+    if alpha <= 0.0 || rw <= 0 || rh <= 0 {
+        return;
+    }
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + rw).min(w);
+    let y1 = (y + rh).min(h);
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            blend_px(fb, w, h, xx, yy, color, alpha);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_progress_bar(
+    fb: &mut [u32], w: i32, h: i32, x: i32, y: i32, bw: i32, bh: i32,
+    frac: f32, color: u32, bg: u32, alpha: f32,
+) {
+    fill_rect(fb, w, h, x, y, bw, bh, bg, alpha);
+    let fw = ((bw as f32) * frac.clamp(0.0, 1.0)).round() as i32;
+    if fw > 0 {
+        fill_rect(fb, w, h, x, y, fw, bh, color, alpha);
+    }
+}
+
+fn draw_minimap(fb: &mut [u32], w: i32, h: i32, mm: &MinimapData, px: i32, py: i32, size: i32) {
+    fill_round_rect(fb, w, h, px, py, size, size, 14, 0x101a26, 0.68);
+    let inset = 10;
+    let ms = size - inset * 2;
+    let mx = px + inset;
+    let my = py + inset;
+    let rng = CAMPUS_HALF + 2.0;
+    let sc = ms as f32 / (2.0 * rng);
+    let map_x = |x: f32| mx + ((x + rng) * sc) as i32;
+    let map_y = |z: f32| my + ((z + rng) * sc) as i32;
+    // 底图（草地）
+    fill_rect(fb, w, h, mx, my, ms, ms, 0x35503a, 0.92);
+    // 道路轴线
+    fill_rect(fb, w, h, map_x(-3.5), my, (7.0 * sc) as i32, ms, 0x6e6656, 0.85);
+    fill_rect(fb, w, h, mx, map_y(2.5), ms, (5.0 * sc) as i32, 0x6e6656, 0.85);
+    // 建筑（完好度决定颜色）
+    for r in &mm.rects {
+        let x0 = map_x(r.x0);
+        let y0 = map_y(r.z0);
+        let rw = ((r.x1 - r.x0) * sc).max(2.0) as i32;
+        let rh = ((r.z1 - r.z0) * sc).max(2.0) as i32;
+        let intact = r.intact.clamp(0.0, 1.0);
+        let col = mix_color(0x4a3b36, 0xf0e2c4, intact);
+        fill_rect(fb, w, h, x0, y0, rw, rh, col, 0.95);
+    }
+    // 存活道具（绿点）
+    for &(x, z) in &mm.props {
+        let c = 0x7ad06a;
+        blend_px(fb, w, h, map_x(x), map_y(z), c, 0.95);
+    }
+    // 车辆（黄点=完好，红点=残骸）
+    for &(x, z, alive) in &mm.vehicles {
+        let c = if alive { 0xffd24a } else { 0x8a3a32 };
+        let cx = map_x(x);
+        let cy = map_y(z);
+        fill_rect(fb, w, h, cx - 1, cy - 1, 3, 3, c, 0.95);
+    }
+    // 坦克箭头
+    let tx = map_x(mm.tank_x) as f32;
+    let ty = map_y(mm.tank_z) as f32;
+    let (sh, ch) = mm.heading.sin_cos();
+    let (fx, fz) = (sh, -ch);
+    for s in 0..=8 {
+        let f = s as f32 * 0.9;
+        let cxp = (tx + fx * f) as i32;
+        let cyp = (ty + fz * f) as i32;
+        let wide = (4 - s / 2).max(1);
+        fill_rect(fb, w, h, cxp - wide, cyp, wide * 2, 2, 0xff5a3c, 0.98);
+    }
+    // 炮管方向
+    let ta = mm.heading + mm.turret;
+    let (ts, tc) = ta.sin_cos();
+    for s in 0..=10 {
+        let f = s as f32 * 0.8;
+        blend_px(fb, w, h, (tx + ts * f) as i32, (ty - tc * f) as i32, 0xffffff, 0.85);
+    }
+    draw_text(fb, w, h, px + 12, py + size - 16, "N", 1, 0x9fc6e8, 0.85, false);
+    let s = "CAMPUS MAP";
+    let sw = text_width(s, 1);
+    draw_text(fb, w, h, px + size - 12 - sw, py + size - 16, s, 1, 0x9fc6e8, 0.75, false);
 }
 
 // ---------------- 校园地面颜色（解析覆盖率抗锯齿） ----------------
@@ -528,7 +837,7 @@ fn track_albedo_aa(wx: f32, wz: f32, inv_fp: f32) -> (u32, f32) {
 }
 
 #[inline]
-fn ground_albedo_aa(wx: f32, wz: f32, fp: f32, inv_fp: f32) -> u32 {
+fn ground_albedo_aa(wx: f32, wz: f32, fp: f32, inv_fp: f32, decals: &[u8]) -> u32 {
     let mut col = GRASS_COLOR;
 
     // ---------- 田径场 ----------
@@ -546,17 +855,78 @@ fn ground_albedo_aa(wx: f32, wz: f32, fp: f32, inv_fp: f32) -> u32 {
         }
     }
 
+    // ---------- 地面贴花：永久焦痕 / 履带印（世界空间纹理采样） ----------
+    let dec_scale = DECAL_N as f32 / (2.0 * DECAL_HALF);
+    let dpx = ((wx + DECAL_HALF) * dec_scale) as i32;
+    let dpz = ((wz + DECAL_HALF) * dec_scale) as i32;
+    let mut dec_tread = false;
+    let mut dec_scorch = 0.0f32;
+    if dpx >= 0 && dpz >= 0 && dpx < DECAL_N as i32 && dpz < DECAL_N as i32 {
+        let d = decals[dpz as usize * DECAL_N + dpx as usize];
+        if d >= 128 {
+            dec_tread = true;
+        } else if d > 0 {
+            dec_scorch = d as f32 / 127.0;
+        }
+    }
+    if dec_tread {
+        col = mix_color(col, 0x6e5a44, 0.42);
+    }
+
+    // ---------- 篮球场（蓝绿场地 + 白线） ----------
+    let in_court = wx > -24.0 - fp && wx < -12.0 + fp && wz > 24.0 - fp && wz < 34.0 + fp;
+    if in_court {
+        let cc_cov = rect_cov(wx, wz, -18.0, 29.0, 5.2, 3.6, inv_fp);
+        if cc_cov > 0.0 {
+            let mut ccol = 0x4a8f7a;
+            let lx = (wx + 18.0).abs();
+            let lz = (wz - 29.0).abs();
+            let boundary = rect_cov(wx, wz, -18.0, 29.0, 5.0, 3.4, inv_fp) - rect_cov(wx, wz, -18.0, 29.0, 4.88, 3.28, inv_fp);
+            let center = clamp01(0.5 + (0.06 - lx) * inv_fp) * clamp01(0.5 - (lz - 3.3) * inv_fp);
+            let ring_d = ((lx * lx + lz * lz).sqrt() - 1.5).abs();
+            let ring = clamp01(0.5 + (0.06 - ring_d) * inv_fp);
+            let line = boundary.clamp(0.0, 1.0).max(center).max(ring);
+            if line > 0.0 {
+                ccol = mix_color(ccol, LINE_COLOR, line);
+            }
+            col = mix_color(col, ccol, cc_cov);
+        }
+    }
+
+    // ---------- 停车场（沥青 + 车位线） ----------
+    let in_park = wx > 22.0 - fp && wx < 50.0 + fp && wz > 50.5 - fp && wz < 63.5 + fp;
+    if in_park {
+        let pc_cov = rect_cov(wx, wz, 36.0, 57.0, 13.5, 6.0, inv_fp);
+        if pc_cov > 0.0 {
+            let mut pcol = 0x54585e;
+            let gx = (wx - 22.0) * (1.0 / 3.0);
+            let fx = gx - gx.floor();
+            let dx = (fx - 0.5).abs() * 3.0;
+            let stall = clamp01(0.5 + (0.055 - dx) * inv_fp) * rect_cov(wx, wz, 36.0, 57.0, 13.2, 5.4, inv_fp);
+            if stall > 0.0 {
+                pcol = mix_color(pcol, LINE_COLOR, stall * 0.9);
+            }
+            col = mix_color(col, pcol, pc_cov);
+        }
+    }
+
     // ---------- 校园铺装路面 / 广场（覆盖率 + 1.6m 铺砖缝） ----------
     let in_plaza =
         wx > -18.0 - fp && wx < 18.0 + fp && wz > -18.0 - fp && wz < -6.0 + fp;
     let in_main =
-        wx > -3.5 - fp && wx < 3.5 + fp && wz > -18.0 - fp && wz < 48.0 + fp;
-    let in_cross = wz > 2.5 - fp && wz < 7.5 + fp && wx > -46.0 - fp && wx < 46.0 + fp;
-    if in_plaza || in_main || in_cross {
+        wx > -3.5 - fp && wx < 3.5 + fp && wz > -18.0 - fp && wz < CAMPUS_HALF - 1.0 + fp;
+    let in_cross = wz > 2.5 - fp && wz < 7.5 + fp && wx > -CAMPUS_HALF + 2.0 - fp && wx < CAMPUS_HALF - 2.0 + fp;
+    let in_north = wz > -33.5 - fp && wz < -30.5 + fp && wx > -54.0 - fp && wx < 54.0 + fp;
+    let in_west = wx > -22.0 - fp && wx < -19.0 + fp && wz > -30.5 - fp && wz < 42.0 + fp;
+    let in_east = wx > 17.0 - fp && wx < 20.0 + fp && wz > -30.5 - fp && wz < 42.0 + fp;
+    if in_plaza || in_main || in_cross || in_north || in_west || in_east {
         let cp = if in_plaza { rect_cov(wx, wz, 0.0, -12.0, 18.0, 6.0, inv_fp) } else { 0.0 };
-        let cm = if in_main { rect_cov(wx, wz, 0.0, 15.0, 3.5, 33.0, inv_fp) } else { 0.0 };
-        let cc = if in_cross { rect_cov(wx, wz, 0.0, 5.0, 46.0, 2.5, inv_fp) } else { 0.0 };
-        let p = 1.0 - (1.0 - cp) * (1.0 - cm) * (1.0 - cc);
+        let cm = if in_main { rect_cov(wx, wz, 0.0, 25.5, 3.5, 43.5, inv_fp) } else { 0.0 };
+        let cc = if in_cross { rect_cov(wx, wz, 0.0, 5.0, 66.0, 2.5, inv_fp) } else { 0.0 };
+        let cn = if in_north { rect_cov(wx, wz, 0.0, -32.0, 52.0, 1.5, inv_fp) } else { 0.0 };
+        let cw = if in_west { rect_cov(wx, wz, -20.5, 5.75, 1.5, 36.25, inv_fp) } else { 0.0 };
+        let ce = if in_east { rect_cov(wx, wz, 18.5, 5.75, 1.5, 36.25, inv_fp) } else { 0.0 };
+        let p = 1.0 - (1.0 - cp) * (1.0 - cm) * (1.0 - cc) * (1.0 - cn) * (1.0 - cw) * (1.0 - ce);
         if p > 0.0 {
             // 铺砖缝：每 1.6m 一条，半宽 0.056m
             let gx = wx * 0.625;
@@ -577,6 +947,9 @@ fn ground_albedo_aa(wx: f32, wz: f32, fp: f32, inv_fp: f32) -> u32 {
             };
             col = if p >= 1.0 { pc } else { mix_color(col, pc, p) };
         }
+    }
+    if dec_scorch > 0.0 {
+        col = mix_color(col, 0x1d1712, dec_scorch * 0.72);
     }
     col
 }
@@ -979,15 +1352,7 @@ mod tests {
             60.0,
             width as f32 / height as f32,
         );
-        let hud = HudState {
-            speed_kmh: 0,
-            shells: 0,
-            walls_broken: 0,
-            cooldown: 0.0,
-            help_alpha: 0.0,
-            hit_blocks: 0,
-            hit_alpha: 0.0,
-        };
+        let hud = HudState::default();
         r.render(&mut w, &cam, 0.0, &hud);
         let mut distinct = std::collections::HashSet::new();
         for &px in &r.fb {
@@ -1018,17 +1383,19 @@ mod tests {
     #[test]
     fn ground_aa_blends_boundaries() {
         // 主路边界 x = 3.5：像素中心正好落在边界上，覆盖率应为 50%
-        let mid = ground_albedo_aa(3.5, 20.0, 0.1, 10.0);
+        let none = vec![0u8; DECAL_N * DECAL_N];
+        let mid = ground_albedo_aa(3.5, 20.0, 0.1, 10.0, &none);
         assert_ne!(mid, PATH_COLOR);
         assert_ne!(mid, GRASS_COLOR);
-        assert_eq!(ground_albedo_aa(5.0, 20.0, 0.1, 10.0), GRASS_COLOR);
-        assert_eq!(ground_albedo_aa(2.0, 20.0, 0.1, 10.0), PATH_COLOR);
+        assert_eq!(ground_albedo_aa(5.0, 20.0, 0.1, 10.0, &none), GRASS_COLOR);
+        assert_eq!(ground_albedo_aa(2.0, 20.0, 0.1, 10.0, &none), PATH_COLOR);
         // 田径场：内场/跑道边界处同样应有混合色
         let edge = ground_albedo_aa(
             crate::scene::TRACK_CX + crate::scene::TRACK_HALF_LEN + crate::scene::TRACK_INNER,
             crate::scene::TRACK_CZ,
             0.1,
             10.0,
+            &none,
         );
         assert_ne!(edge, GRASS_FIELD);
         assert_ne!(edge, TRACK_COLOR);
@@ -1045,15 +1412,7 @@ mod tests {
             60.0,
             width as f32 / height as f32,
         );
-        let hud = HudState {
-            speed_kmh: 0,
-            shells: 0,
-            walls_broken: 0,
-            cooldown: 0.0,
-            help_alpha: 0.0,
-            hit_blocks: 0,
-            hit_alpha: 0.0,
-        };
+        let hud = HudState::default();
         r.render(&mut w, &cam, 0.0, &hud);
         let tank_len = r.tank_tris.len();
         assert!(tank_len > 0);
