@@ -1,0 +1,17 @@
+[package]
+name = "tank-school"
+version = "0.1.0"
+edition = "2021"
+description = "坦克进学校 —— 纯 Rust 原生 3D 反差小游戏：开坦克在校园里开炮，建筑墙壁碎裂且永久保留"
+
+[dependencies]
+winit = "0.30"
+softbuffer = "0.4"
+png = "0.17"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
