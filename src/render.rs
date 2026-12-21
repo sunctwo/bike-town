@@ -1,7 +1,7 @@
 //! 纯 Rust 软件 3D 渲染器（无 Three.js / 无 WebGL / 无 GPU）：
 //! 天空+校园地面逐行/逐像素求值、三角形光栅化、z-buffer、雾、可重建阴影贴图、点阵字 HUD。
 
-use crate::math::{scale_color, smoothstep, Vec3};
+use crate::math::{mix_color, smoothstep, Vec3};
 use crate::scene::{
     build_building, build_fx, build_props, build_tank, Chunk, ShadowMap, Tri,
     FOG_COLOR, FOG_END, FOG_START, GRASS_COLOR, GRASS_FIELD, LINE_COLOR, PATH_COLOR, PATH_LINE,
@@ -46,10 +46,29 @@ pub struct HudState {
     pub hit_alpha: f32,
 }
 
+/// 4 个 sRGB 像素的整数平均（各通道先右移 2 位避免跨通道进位）。
+#[inline]
+fn avg4(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    ((a >> 2) & 0x3F3F3F)
+        + ((b >> 2) & 0x3F3F3F)
+        + ((c >> 2) & 0x3F3F3F)
+        + ((d >> 2) & 0x3F3F3F)
+}
+
 pub struct Renderer {
+    /// 输出尺寸（HUD 也按这个分辨率绘制，保持点阵字锐利）
     pub width: usize,
     pub height: usize,
+    /// 超采样倍数：内部按 width*ss × height*ss 渲染，再盒式降采样
+    pub ss: usize,
+    iw: usize,
+    ih: usize,
+    /// 输出帧缓冲（最终画面）
     pub fb: Vec<u32>,
+    /// 天空+地面背景（按输出分辨率绘制，地面用解析覆盖率抗锯齿）
+    bg_fb: Vec<u32>,
+    /// 3D 几何/坦克/特效（按超采样内部尺寸绘制，仅覆盖处有效）
+    geo_fb: Vec<u32>,
     depth: Vec<f32>,
     shadow: ShadowMap,
     prop_chunks: Vec<Chunk>,
@@ -60,9 +79,11 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(width: usize, height: usize, world: &mut World) -> Self {
+    pub fn with_ss(width: usize, height: usize, ss: usize, world: &mut World) -> Self {
         let width = width.max(16);
         let height = height.max(16);
+        let ss = ss.clamp(1, 4);
+        let (iw, ih) = (width * ss, height * ss);
         let prop_chunks = build_props(world);
         let mut building_chunks = Vec::with_capacity(world.buildings.len());
         for b in world.buildings.iter_mut() {
@@ -79,8 +100,13 @@ impl Renderer {
         Self {
             width,
             height,
+            ss,
+            iw,
+            ih,
             fb: vec![0; width * height],
-            depth: vec![0.0; width * height],
+            bg_fb: vec![0; width * height],
+            geo_fb: vec![0; iw * ih],
+            depth: vec![0.0; iw * ih],
             shadow,
             prop_chunks,
             building_chunks,
@@ -98,8 +124,12 @@ impl Renderer {
         }
         self.width = width;
         self.height = height;
+        self.iw = width * self.ss;
+        self.ih = height * self.ss;
         self.fb.resize(width * height, 0);
-        self.depth.resize(width * height, 0.0);
+        self.bg_fb.resize(width * height, 0);
+        self.geo_fb.resize(self.iw * self.ih, 0);
+        self.depth.resize(self.iw * self.ih, 0.0);
     }
 
     pub fn render(&mut self, world: &mut World, cam: &Camera, now: f32, hud: &HudState) {
@@ -120,15 +150,17 @@ impl Renderer {
 
         self.draw_sky_ground(world, cam);
 
-        let w = self.width;
-        let h = self.height;
+        // 3D 几何按超采样分辨率绘制：深度清零，被覆盖的子采样点 depth > 0
+        self.depth.fill(0.0);
+        let w = self.iw;
+        let h = self.ih;
         let focal = 0.5 * h as f32 / cam.tan_half;
         let tan_x = cam.tan_half * cam.aspect;
         let tan_y = cam.tan_half;
 
         // 静态场景（道具 + 建筑）
         {
-            let Renderer { fb, depth, prop_chunks, building_chunks, .. } = self;
+            let Renderer { geo_fb: fb, depth, prop_chunks, building_chunks, .. } = self;
             for chunk in prop_chunks.iter().chain(building_chunks.iter().filter_map(|c| c.as_ref())) {
                 let c = cam.to_view(chunk.center);
                 let r = chunk.radius;
@@ -148,7 +180,7 @@ impl Renderer {
         // 坦克
         build_tank(world, now, &mut self.tank_tris);
         {
-            let Renderer { fb, depth, tank_tris, .. } = self;
+            let Renderer { geo_fb: fb, depth, tank_tris, .. } = self;
             for tri in tank_tris.iter() {
                 raster_tri(tri, cam, w, h, focal, fb, depth);
             }
@@ -156,13 +188,70 @@ impl Renderer {
         // 炮弹 + 爆炸/烟/火星/碎片
         build_fx(world, &mut self.fx_tris);
         {
-            let Renderer { fb, depth, fx_tris, .. } = self;
+            let Renderer { geo_fb: fb, depth, fx_tris, .. } = self;
             for tri in fx_tris.iter() {
                 raster_tri(tri, cam, w, h, focal, fb, depth);
             }
         }
 
+        // 合成：几何（超采样）+ 背景（1x，已解析抗锯齿）→ 输出缓冲，再画 HUD
+        self.composite();
         self.draw_hud(hud);
+    }
+
+    /// 合成：每个输出像素的 ss×ss 个子采样点，几何覆盖处取几何颜色，否则取 1x 背景色，再平均。
+    fn composite(&mut self) {
+        let (w, h, ss) = (self.width, self.height, self.ss);
+        let fb = &mut self.fb;
+        if ss == 1 {
+            for i in 0..w * h {
+                fb[i] = if self.depth[i] > 0.0 { self.geo_fb[i] } else { self.bg_fb[i] };
+            }
+            return;
+        }
+        if ss == 2 {
+            let iw = self.iw;
+            for y in 0..h {
+                let d0 = 2 * y * iw;
+                let d1 = d0 + iw;
+                for x in 0..w {
+                    let (i0, i1, i2, i3) = (d0 + 2 * x, d0 + 2 * x + 1, d1 + 2 * x, d1 + 2 * x + 1);
+                    let (z0, z1, z2, z3) =
+                        (self.depth[i0], self.depth[i1], self.depth[i2], self.depth[i3]);
+                    let bg = self.bg_fb[y * w + x];
+                    if z0 <= 0.0 && z1 <= 0.0 && z2 <= 0.0 && z3 <= 0.0 {
+                        fb[y * w + x] = bg;
+                        continue;
+                    }
+                    let c0 = if z0 > 0.0 { self.geo_fb[i0] } else { bg };
+                    let c1 = if z1 > 0.0 { self.geo_fb[i1] } else { bg };
+                    let c2 = if z2 > 0.0 { self.geo_fb[i2] } else { bg };
+                    let c3 = if z3 > 0.0 { self.geo_fb[i3] } else { bg };
+                    fb[y * w + x] = avg4(c0, c1, c2, c3);
+                }
+            }
+            return;
+        }
+        let iw = self.iw;
+        let n = (ss * ss) as u32;
+        let half = n / 2;
+        for y in 0..h {
+            for x in 0..w {
+                let bg = self.bg_fb[y * w + x];
+                let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+                for sy in 0..ss {
+                    let row = (y * ss + sy) * iw + x * ss;
+                    for sx in 0..ss {
+                        let p = if self.depth[row + sx] > 0.0 { self.geo_fb[row + sx] } else { bg };
+                        r += (p >> 16) & 255;
+                        g += (p >> 8) & 255;
+                        b += p & 255;
+                    }
+                }
+                fb[y * w + x] =
+                    (((r + half) / n) << 16) | (((g + half) / n) << 8) | ((b + half) / n);
+            }
+        }
     }
 
     fn draw_sky_ground(&mut self, world: &World, cam: &Camera) {
@@ -200,21 +289,13 @@ impl Renderer {
                 let el = (by / len).clamp(0.0, 1.0);
                 let t = (el * 1.55).clamp(0.0, 1.0);
                 let col = lut[(t * 63.0) as usize];
-                self.fb[row..row + w].fill(col);
-                self.depth[row..row + w].fill(0.0);
+                self.bg_fb[row..row + w].fill(col);
                 continue;
             }
 
             let t = -eye.y / by;
-            if t <= 0.0 {
-                self.fb[row..row + w].fill(FOG_COLOR);
-                self.depth[row..row + w].fill(0.0);
-                continue;
-            }
-            let inv_t = 1.0 / t;
-            if t >= FOG_END {
-                self.fb[row..row + w].fill(FOG_COLOR);
-                self.depth[row..row + w].fill(inv_t);
+            if t <= 0.0 || t >= FOG_END {
+                self.bg_fb[row..row + w].fill(FOG_COLOR);
                 continue;
             }
             let fog_w = smoothstep(FOG_START, FOG_END, t);
@@ -229,29 +310,32 @@ impl Renderer {
             let wz0 = eye.z + (bz + cam.right.z * a0) * t;
             let step_x = cam.right.x * da * t;
             let step_z = cam.right.z * da * t;
+            // 该行像素在地面上的世界尺寸：用于地面着色解析抗锯齿
+            let fp = (step_x * step_x + step_z * step_z).sqrt().max(1e-4);
+            let inv_fp = 1.0 / fp;
             let mut wx = wx0;
             let mut wz = wz0;
-            let (fb_row, dep_row) = (
-                &mut self.fb[row..row + w],
-                &mut self.depth[row..row + w],
-            );
+            let fb_row = &mut self.bg_fb[row..row + w];
 
             for x in 0..w {
-                let mut col = ground_albedo(wx, wz);
+                let mut col = ground_albedo_aa(wx, wz, fp, inv_fp);
 
-                // 静态阴影贴图采样
+                // 静态阴影贴图采样（未受阴影时跳过浮点换算）
                 let six = ((wx + sh_half) * sh_scale) as i32;
                 let siy = ((wz + sh_half) * sh_scale) as i32;
-                let map_sh = if six >= 0 && siy >= 0 && six < sh_n && siy < sh_n {
-                    sh_data[siy as usize * sh_n as usize + six as usize] as f32 * (1.0 / 255.0)
+                let sh = if six >= 0 && siy >= 0 && six < sh_n && siy < sh_n {
+                    sh_data[siy as usize * sh_n as usize + six as usize]
                 } else {
-                    0.0
+                    0
                 };
+                let mut darken = 1.0;
+                if sh != 0 {
+                    darken = 1.0 - 0.42 * (sh as f32 * (1.0 / 255.0));
+                }
 
                 // 坦克的动态投影（只在其附近计算，用乘法代替 powi）
                 let ddx = wx - bsx;
                 let ddz = wz - bsz;
-                let mut darken = 1.0 - 0.42 * map_sh;
                 if ddx * ddx + ddz * ddz < 22.0 {
                     let along = ddx * fwd_x + ddz * fwd_z;
                     let across = ddx * right_x + ddz * right_z;
@@ -286,7 +370,6 @@ impl Renderer {
                     col = ((r as u32) << 16) | ((g as u32) << 8) | b_ as u32;
                 }
                 fb_row[x] = col;
-                dep_row[x] = inv_t;
                 wx += step_x;
                 wz += step_z;
             }
@@ -374,64 +457,128 @@ impl Renderer {
     }
 }
 
-// ---------------- 校园地面颜色 ----------------
+// ---------------- 校园地面颜色（解析覆盖率抗锯齿） ----------------
+// 每个像素拿到世界坐标 (wx, wz) 和该行像素在地面上的世界尺寸 fp。
+// 对边界/细线用 1 像素宽的线性斜坡计算覆盖率，再做颜色混合——等价于对程序化图案做精确面积采样，
+// 不依赖超采样就能让跑道、白线、铺砖缝保持平滑。
 #[inline]
-fn ground_albedo(wx: f32, wz: f32) -> u32 {
-    // ---------- 田径场（红色跑道 + 绿茵球场） ----------
-    if wx > TRACK_CX - TRACK_HALF_LEN - TRACK_OUTER - 0.3
-        && wx < TRACK_CX + TRACK_HALF_LEN + TRACK_OUTER + 0.3
-        && wz > TRACK_CZ - TRACK_OUTER - 0.3
-        && wz < TRACK_CZ + TRACK_OUTER + 0.3
+fn clamp01(x: f32) -> f32 {
+    x.clamp(0.0, 1.0)
+}
+
+/// 轴对齐矩形覆盖率：dx/dz 是到矩形边界的世界距离，除以像素尺寸 fp 得到像素距离。
+#[inline]
+fn rect_cov(wx: f32, wz: f32, cx: f32, cz: f32, hx: f32, hz: f32, inv_fp: f32) -> f32 {
+    let dx = (wx - cx).abs() - hx;
+    let dz = (wz - cz).abs() - hz;
+    clamp01(0.5 - dx * inv_fp) * clamp01(0.5 - dz * inv_fp)
+}
+
+/// 田径场（红色跑道 + 绿茵球场 + 白线），返回 (颜色, 外边界覆盖率)。
+#[inline]
+fn track_albedo_aa(wx: f32, wz: f32, inv_fp: f32) -> (u32, f32) {
+    let tx = (wx - TRACK_CX).abs() - TRACK_HALF_LEN;
+    let dx = if tx > 0.0 { tx } else { 0.0 };
+    let dz = wz - TRACK_CZ;
+    let d = (dx * dx + dz * dz).sqrt();
+    let outer_cov = clamp01(0.5 - (d - TRACK_OUTER) * inv_fp);
+    if outer_cov <= 0.0 {
+        return (0, 0.0);
+    }
+    // 球场 vs 跑道（内边界平滑过渡）
+    let field_cov = clamp01(0.5 - (d - TRACK_INNER) * inv_fp);
+    let mut col = if field_cov <= 0.0 {
+        TRACK_COLOR
+    } else if field_cov >= 1.0 {
+        GRASS_FIELD
+    } else {
+        mix_color(TRACK_COLOR, GRASS_FIELD, field_cov)
+    };
+
+    // 跑道线：内圈、外圈、每 1.275m 一条分道线
+    let inner_line = clamp01(0.5 + (0.0425 - (d - (TRACK_INNER + 0.0425)).abs()) * inv_fp);
+    let outer_line = clamp01(0.5 + (0.0425 - (d - (TRACK_OUTER - 0.0425)).abs()) * inv_fp);
+    let rel = d - TRACK_INNER;
+    let lf = rel * (1.0 / 1.275);
+    let lfrac = lf - lf.floor();
+    let ldist = lfrac.min(1.0 - lfrac) * 1.275;
+    let lane_line = clamp01(0.5 + (0.0375 - ldist) * inv_fp);
+    let line_cov = inner_line.max(outer_line).max(lane_line);
+    if line_cov >= 1.0 {
+        col = LINE_COLOR;
+    } else if line_cov > 0.0 {
+        col = mix_color(col, LINE_COLOR, line_cov);
+    }
+
+    // 球场白线：中线 + 中圈
+    if field_cov > 0.0 {
+        let cx = wx - TRACK_CX;
+        let c = (cx * cx + dz * dz).sqrt();
+        let circle = clamp01(0.5 + (0.07 - (c - 2.2).abs()) * inv_fp);
+        let bar_x = clamp01(0.5 - (cx.abs() - 0.07) * inv_fp);
+        let bar_z = clamp01(0.5 - (dz.abs() - 3.2) * inv_fp);
+        let f_line = circle.max(bar_x * bar_z) * field_cov;
+        if f_line >= 1.0 {
+            col = LINE_COLOR;
+        } else if f_line > 0.0 {
+            col = mix_color(col, LINE_COLOR, f_line);
+        }
+    }
+    (col, outer_cov)
+}
+
+#[inline]
+fn ground_albedo_aa(wx: f32, wz: f32, fp: f32, inv_fp: f32) -> u32 {
+    let mut col = GRASS_COLOR;
+
+    // ---------- 田径场 ----------
+    let pad = fp * 1.5;
+    if wx > TRACK_CX - TRACK_HALF_LEN - TRACK_OUTER - pad
+        && wx < TRACK_CX + TRACK_HALF_LEN + TRACK_OUTER + pad
+        && wz > TRACK_CZ - TRACK_OUTER - pad
+        && wz < TRACK_CZ + TRACK_OUTER + pad
     {
-        let tx = (wx - TRACK_CX).abs() - TRACK_HALF_LEN;
-        let dx = if tx > 0.0 { tx } else { 0.0 };
-        let dz = wz - TRACK_CZ;
-        let d2 = dx * dx + dz * dz;
-        let inner2 = TRACK_INNER * TRACK_INNER;
-        if d2 < inner2 {
-            // 球场白线（用平方距离比较代替 sqrt）
-            let cx = wx - TRACK_CX;
-            let c2 = cx * cx + dz * dz;
-            let r0 = 2.2 - 0.07;
-            let r1 = 2.2 + 0.07;
-            if (cx.abs() < 0.07 && dz.abs() < 3.2) || (c2 > r0 * r0 && c2 < r1 * r1) {
-                return LINE_COLOR;
-            }
-            return GRASS_FIELD;
-        }
-        if d2 < TRACK_OUTER * TRACK_OUTER {
-            let d = d2.sqrt();
-            let rel = d - TRACK_INNER;
-            let f = rel * (1.0 / 1.275);
-            if rel < 0.085 || (f - f.floor()) < 0.075 * (1.0 / 1.275) || d > TRACK_OUTER - 0.085 {
-                return LINE_COLOR;
-            }
-            return TRACK_COLOR;
+        let (tc, cov) = track_albedo_aa(wx, wz, inv_fp);
+        if cov >= 1.0 {
+            col = tc;
+        } else if cov > 0.0 {
+            col = mix_color(col, tc, cov);
         }
     }
 
-    // ---------- 校园铺装路面 / 广场 ----------
-    let on_plaza = wx > -18.0 && wx < 18.0 && wz > -18.0 && wz < -6.0;
-    let on_main_path = wx > -3.5 && wx < 3.5 && wz >= -18.0 && wz < 48.0;
-    let on_cross_path = wz > 2.5 && wz < 7.5 && wx > -46.0 && wx < 46.0;
-    if on_plaza || on_main_path || on_cross_path {
-        // 1.6m 铺砖缝
-        let fx = wx * 0.625;
-        let fx = fx - fx.floor();
-        let fz = wz * 0.625;
-        let fz = fz - fz.floor();
-        if fx.min(1.0 - fx) < 0.035 || fz.min(1.0 - fz) < 0.035 {
-            return PATH_LINE;
+    // ---------- 校园铺装路面 / 广场（覆盖率 + 1.6m 铺砖缝） ----------
+    let in_plaza =
+        wx > -18.0 - fp && wx < 18.0 + fp && wz > -18.0 - fp && wz < -6.0 + fp;
+    let in_main =
+        wx > -3.5 - fp && wx < 3.5 + fp && wz > -18.0 - fp && wz < 48.0 + fp;
+    let in_cross = wz > 2.5 - fp && wz < 7.5 + fp && wx > -46.0 - fp && wx < 46.0 + fp;
+    if in_plaza || in_main || in_cross {
+        let cp = if in_plaza { rect_cov(wx, wz, 0.0, -12.0, 18.0, 6.0, inv_fp) } else { 0.0 };
+        let cm = if in_main { rect_cov(wx, wz, 0.0, 15.0, 3.5, 33.0, inv_fp) } else { 0.0 };
+        let cc = if in_cross { rect_cov(wx, wz, 0.0, 5.0, 46.0, 2.5, inv_fp) } else { 0.0 };
+        let p = 1.0 - (1.0 - cp) * (1.0 - cm) * (1.0 - cc);
+        if p > 0.0 {
+            // 铺砖缝：每 1.6m 一条，半宽 0.056m
+            let gx = wx * 0.625;
+            let fx = gx - gx.floor();
+            let dx = fx.min(1.0 - fx) * 1.6;
+            let gz = wz * 0.625;
+            let fz = gz - gz.floor();
+            let dz = fz.min(1.0 - fz) * 1.6;
+            let sx = clamp01(0.5 + (0.056 - dx) * inv_fp);
+            let sz = clamp01(0.5 + (0.056 - dz) * inv_fp);
+            let seam = 1.0 - (1.0 - sx) * (1.0 - sz);
+            let pc = if seam <= 0.0 {
+                PATH_COLOR
+            } else if seam >= 1.0 {
+                PATH_LINE
+            } else {
+                mix_color(PATH_COLOR, PATH_LINE, seam)
+            };
+            col = if p >= 1.0 { pc } else { mix_color(col, pc, p) };
         }
-        return PATH_COLOR;
     }
-
-    // ---------- 草地（廉价 3 档明暗变化） ----------
-    let ix = (wx * 0.3).floor() as i32;
-    let iz = (wz * 0.3).floor() as i32;
-    let h = (ix as u32).wrapping_mul(374_761_393).wrapping_add((iz as u32).wrapping_mul(668_265_263));
-    let step = ((h >> 13) & 3) as f32;
-    scale_color(GRASS_COLOR, 0.955 + 0.022 * step)
+    col
 }
 
 // ---------------- 光栅化 ----------------
@@ -552,11 +699,6 @@ fn raster_screen(
         return;
     }
     let inv_area = 1.0 / area;
-    let start_x = min_x as f32 + 0.5;
-    let start_y = min_y as f32 + 0.5;
-    let mut w0_row = edge(v1.x, v1.y, v2.x, v2.y, start_x, start_y) * inv_area;
-    let mut w1_row = edge(v2.x, v2.y, v0.x, v0.y, start_x, start_y) * inv_area;
-    let mut w2_row = edge(v0.x, v0.y, v1.x, v1.y, start_x, start_y) * inv_area;
     let dw0dx = (v1.y - v2.y) * inv_area;
     let dw0dy = (v2.x - v1.x) * inv_area;
     let dw1dx = (v2.y - v0.y) * inv_area;
@@ -565,31 +707,73 @@ fn raster_screen(
     let dw2dy = (v1.x - v0.x) * inv_area;
     let (iz0, iz1, iz2) = (v0.inv_z, v1.inv_z, v2.inv_z);
     let (f0, f1, f2) = (v0.fog, v1.fog, v2.fog);
+    let has_fog = f0 > 0.001 || f1 > 0.001 || f2 > 0.001;
+    // 深度与雾沿着扫描线是线性的：每像素只需一次加法
+    let diz_dx = dw0dx * iz0 + dw1dx * iz1 + dw2dx * iz2;
+    let dfog_dx = dw0dx * f0 + dw1dx * f1 + dw2dx * f2;
+
+    let start_x = min_x as f32 + 0.5;
+    let start_y = min_y as f32 + 0.5;
+    let mut w0_row = edge(v1.x, v1.y, v2.x, v2.y, start_x, start_y) * inv_area;
+    let mut w1_row = edge(v2.x, v2.y, v0.x, v0.y, start_x, start_y) * inv_area;
+    let mut w2_row = edge(v0.x, v0.y, v1.x, v1.y, start_x, start_y) * inv_area;
+    let min_xf = min_x as f32;
 
     for y in min_y..=max_y {
-        let mut w0 = w0_row;
-        let mut w1 = w1_row;
-        let mut w2 = w2_row;
-        let row = y as usize * w;
-        for x in min_x..=max_x {
-            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                let inv_z = w0 * iz0 + w1 * iz1 + w2 * iz2;
-                let idx = row + x as usize;
-                if inv_z > depth[idx] {
-                    depth[idx] = inv_z;
-                    let fog = (w0 * f0 + w1 * f1 + w2 * f2).clamp(0.0, 1.0);
-                    fb[idx] = if fog <= 0.001 {
-                        color
-                    } else if fog >= 0.999 {
-                        FOG_COLOR
-                    } else {
-                        crate::math::mix_color(color, FOG_COLOR, fog)
-                    };
+        // 行内扫描线：三个重心权重都 >= 0 的像素下标区间 [xs, xe]
+        let mut lo = min_xf;
+        let mut hi = max_x as f32;
+        let mut empty = false;
+        for (wr, d) in [(w0_row, dw0dx), (w1_row, dw1dx), (w2_row, dw2dx)] {
+            if d > 1e-12 {
+                let xb = min_xf - wr / d;
+                if xb > lo {
+                    lo = xb;
+                }
+            } else if d < -1e-12 {
+                let xb = min_xf - wr / d;
+                if xb < hi {
+                    hi = xb;
+                }
+            } else if wr < 0.0 {
+                empty = true;
+            }
+        }
+        if !empty && lo <= hi {
+            let xs = (lo.ceil() as i32).max(min_x);
+            let xe = (hi.floor() as i32).min(max_x);
+            if xs <= xe {
+                let dxs = xs as f32 - min_xf;
+                let mut inv_z = w0_row * iz0 + w1_row * iz1 + w2_row * iz2 + diz_dx * dxs;
+                let mut fog = w0_row * f0 + w1_row * f1 + w2_row * f2 + dfog_dx * dxs;
+                let row = y as usize * w;
+                if !has_fog {
+                    for x in xs..=xe {
+                        let idx = row + x as usize;
+                        if inv_z > depth[idx] {
+                            depth[idx] = inv_z;
+                            fb[idx] = color;
+                        }
+                        inv_z += diz_dx;
+                    }
+                } else {
+                    for x in xs..=xe {
+                        let idx = row + x as usize;
+                        if inv_z > depth[idx] {
+                            depth[idx] = inv_z;
+                            fb[idx] = if fog <= 0.001 {
+                                color
+                            } else if fog >= 0.999 {
+                                FOG_COLOR
+                            } else {
+                                mix_color(color, FOG_COLOR, fog)
+                            };
+                        }
+                        inv_z += diz_dx;
+                        fog += dfog_dx;
+                    }
                 }
             }
-            w0 += dw0dx;
-            w1 += dw1dx;
-            w2 += dw2dx;
         }
         w0_row += dw0dy;
         w1_row += dw1dy;
@@ -788,7 +972,7 @@ mod tests {
     fn renders_campus_tank_and_explosion() {
         let mut w = World::new(DEFAULT_SEED);
         let (width, height) = (384usize, 240usize);
-        let mut r = Renderer::new(width, height, &mut w);
+        let mut r = Renderer::with_ss(width, height, 2, &mut w);
         let cam = Camera::look_at(
             Vec3::new(0.0, 4.9, 13.8),
             Vec3::new(0.0, 1.6, -2.0),
@@ -825,10 +1009,36 @@ mod tests {
     }
 
     #[test]
+    fn avg4_averages_four_pixels() {
+        assert_eq!(avg4(0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF), 0xFCFCFC);
+        assert_eq!(avg4(0xFFFFFF, 0x000000, 0x000000, 0x000000), 0x3F3F3F);
+        assert_eq!(avg4(0xFF0000, 0x0000FF, 0x000000, 0x000000), 0x3F003F);
+    }
+
+    #[test]
+    fn ground_aa_blends_boundaries() {
+        // 主路边界 x = 3.5：像素中心正好落在边界上，覆盖率应为 50%
+        let mid = ground_albedo_aa(3.5, 20.0, 0.1, 10.0);
+        assert_ne!(mid, PATH_COLOR);
+        assert_ne!(mid, GRASS_COLOR);
+        assert_eq!(ground_albedo_aa(5.0, 20.0, 0.1, 10.0), GRASS_COLOR);
+        assert_eq!(ground_albedo_aa(2.0, 20.0, 0.1, 10.0), PATH_COLOR);
+        // 田径场：内场/跑道边界处同样应有混合色
+        let edge = ground_albedo_aa(
+            crate::scene::TRACK_CX + crate::scene::TRACK_HALF_LEN + crate::scene::TRACK_INNER,
+            crate::scene::TRACK_CZ,
+            0.1,
+            10.0,
+        );
+        assert_ne!(edge, GRASS_FIELD);
+        assert_ne!(edge, TRACK_COLOR);
+    }
+
+    #[test]
     fn dynamic_buffers_do_not_grow_unbounded() {
         let mut w = World::new(DEFAULT_SEED);
         let (width, height) = (192usize, 128usize);
-        let mut r = Renderer::new(width, height, &mut w);
+        let mut r = Renderer::with_ss(width, height, 2, &mut w);
         let cam = Camera::look_at(
             Vec3::new(2.1, 4.4, 13.4),
             Vec3::new(0.5, 1.65, 0.8),

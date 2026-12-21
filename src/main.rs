@@ -30,6 +30,7 @@ struct Options {
     screenshot: Option<String>,
     width: u32,
     height: u32,
+    ssaa: usize,
     bench: bool,
     frames: u32,
     show_help: bool,
@@ -43,6 +44,7 @@ impl Default for Options {
             screenshot: None,
             width: 1024,
             height: 640,
+            ssaa: 2,
             bench: false,
             frames: 240,
             show_help: false,
@@ -66,9 +68,12 @@ fn usage() -> String {
   R                 重置坦克位置（被炸碎的墙不会恢复）\n\
   Esc               退出\n\
 \n\
+抗锯齿:\n\
+  默认 2×2 超采样（SSAA，每像素 4 个采样点）；--ssaa 1 关闭（更快，锯齿明显）\n\
+\n\
 无窗口模式:\n\
-  tank-school --screenshot <out.png> [--script <spawn|drive|fire|breach>] [--width W --height H]\n\
-  tank-school --bench [--frames N]\n"
+  tank-school --screenshot <out.png> [--script <spawn|drive|fire|breach>] [--width W --height H] [--ssaa 1|2]\n\
+  tank-school --bench [--frames N] [--ssaa 1|2]\n"
     )
 }
 
@@ -108,6 +113,13 @@ fn parse_args() -> Result<Options, String> {
             "--height" => {
                 let v = next("--height")?;
                 o.height = v.parse().map_err(|_| format!("无效高度: {v}"))?;
+            }
+            "--ssaa" => {
+                let v = next("--ssaa")?;
+                o.ssaa = v.parse().map_err(|_| format!("无效 ssaa: {v}"))?;
+                if !(1..=4).contains(&o.ssaa) {
+                    return Err(format!("ssaa 超出范围: {}（允许 1..4）", o.ssaa));
+                }
             }
             "--bench" => o.bench = true,
             "--frames" => {
@@ -154,7 +166,7 @@ fn run_screenshot(opts: &Options) -> Result<(), String> {
     let height = opts.height as usize;
     let mut game = Game::new(opts.seed);
     let t = simulate_script(&mut game, opts.script);
-    let mut renderer = Renderer::new(width, height, &mut game.world);
+    let mut renderer = Renderer::with_ss(width, height, opts.ssaa, &mut game.world);
     let aspect = width as f32 / height as f32;
     let cam = game.view(aspect);
     let hud = game.hud();
@@ -163,10 +175,11 @@ fn run_screenshot(opts: &Options) -> Result<(), String> {
     save_png(path, width, height, &renderer.fb)?;
     let tank = &game.world.tank;
     eprintln!(
-        "[screenshot] {}x{} seed={} script={} t={:.2}s tank=({:.1},{:.1}) speed={:.1}km/h fired={} explosions={} walls_broken={}/{} fx={} -> {}",
+        "[screenshot] {}x{} seed={} ssaa={} script={} t={:.2}s tank=({:.1},{:.1}) speed={:.1}km/h fired={} explosions={} walls_broken={}/{} fx={} -> {}",
         width,
         height,
         opts.seed,
+        opts.ssaa,
         opts.script.name(),
         t,
         tank.x,
@@ -197,7 +210,7 @@ fn run_bench(opts: &Options) -> Result<(), String> {
             Controls { throttle: 0.0, fire: i == 0 || i == 60, ..Default::default() },
         );
     }
-    let mut renderer = Renderer::new(width, height, &mut game.world);
+    let mut renderer = Renderer::with_ss(width, height, opts.ssaa, &mut game.world);
     let aspect = width as f32 / height as f32;
     for _ in 0..3 {
         let cam = game.view(aspect);
@@ -217,9 +230,10 @@ fn run_bench(opts: &Options) -> Result<(), String> {
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let per = total_ms / frames as f64;
     println!(
-        "[bench] {}x{}  seed={}  frames={}  {:.2} ms/frame  ({:.1} fps)  physics + destruction + software render",
+        "[bench] {}x{}  ssaa={}x  seed={}  frames={}  {:.2} ms/frame  ({:.1} fps)  physics + destruction + software render",
         width,
         height,
+        opts.ssaa,
         opts.seed,
         frames,
         per,
@@ -275,6 +289,7 @@ fn render_size(ww: u32, wh: u32) -> (usize, usize) {
 
 struct App {
     seed: u32,
+    ssaa: usize,
     state: Option<WindowState>,
 }
 
@@ -314,7 +329,7 @@ impl ApplicationHandler for App {
         let size = window.inner_size();
         let (rw, rh) = render_size(size.width.max(1), size.height.max(1));
         let mut game = Game::new(self.seed);
-        let renderer = Renderer::new(rw, rh, &mut game.world);
+        let renderer = Renderer::with_ss(rw, rh, self.ssaa, &mut game.world);
         window.request_redraw();
         self.state = Some(WindowState {
             window,
@@ -461,7 +476,7 @@ fn render_window_frame(st: &mut WindowState) {
 fn run_window(opts: &Options) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| format!("初始化事件循环失败: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App { seed: opts.seed, state: None };
+    let mut app = App { seed: opts.seed, ssaa: opts.ssaa, state: None };
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("事件循环运行失败: {e}"))
