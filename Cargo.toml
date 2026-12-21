@@ -1,0 +1,17 @@
+[package]
+name = "bike-town"
+version = "0.2.0"
+edition = "2021"
+description = "小镇骑行 —— 纯 Rust 原生 3D 小镇骑行游戏（软件渲染，无 Three.js / 无 WebGL）"
+
+[dependencies]
+winit = "0.30"
+softbuffer = "0.4"
+png = "0.17"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

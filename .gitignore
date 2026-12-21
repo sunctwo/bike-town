@@ -1,0 +1,4 @@
+/target
+*.png
+!screenshots/*.png
+.DS_Store
